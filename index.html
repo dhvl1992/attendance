@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Prof. Attendance System</title>
+    <script defer src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+    <style>
+        body { font-family: sans-serif; display: flex; flex-direction: column; align-items: center; background: #f4f4f9; }
+        .container { position: relative; margin-top: 20px; }
+        video { border-radius: 10px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
+        canvas { position: absolute; top: 0; left: 0; }
+        button { margin-top: 20px; padding: 15px 30px; font-size: 18px; background: #28a745; color: white; border: none; border-radius: 5px; cursor: pointer; }
+        button:disabled { background: #ccc; }
+        #status { margin-top: 10px; font-weight: bold; color: #333; }
+    </style>
+</head>
+<body>
+
+    <h1>📸 Class Attendance -> Drive</h1>
+    <div id="status">Loading AI Models (approx 10 sec)...</div>
+    
+    <div class="container">
+        <video id="video" width="640" height="480" autoplay muted></video>
+    </div>
+
+    <button id="snapBtn" onclick="snapAndSend()" disabled>Wait for AI...</button>
+
+<script>
+    // --- CONFIGURATION ---
+    const GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyC44dRrfNdIurq_g5oQbfWyNanh_wP8r4QiiqBDcULeyn3cjg_AI73hzxPU5MhV-2z/exec"; 
+    // We use a public GitHub repo that hosts the models for free
+    const MODEL_URL = 'https://justadudewhohacks.github.io/face-api.js/models';
+
+    const video = document.getElementById('video');
+    const status = document.getElementById('status');
+    const btn = document.getElementById('snapBtn');
+    let labeledFaceDescriptors = []; 
+    let faceMatcher = null;
+
+    // 1. Load Models & Start Video
+    Promise.all([
+        faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
+        faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+        faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+    ]).then(startVideo).catch(err => status.innerText = "Error loading AI: " + err);
+
+    function startVideo() {
+        navigator.mediaDevices.getUserMedia({ video: {} })
+            .then(stream => {
+                video.srcObject = stream;
+                status.innerText = "AI Ready. System Active.";
+                btn.disabled = false;
+                btn.innerText = "📸 Capture & Save";
+                loadLocalMemory();
+            });
+    }
+
+    // 2. The Main Logic
+    async function snapAndSend() {
+        status.innerText = "Processing...";
+        btn.disabled = true;
+
+        // Detect Faces
+        const detections = await faceapi.detectAllFaces(video).withFaceLandmarks().withFaceDescriptors();
+        
+        if (detections.length === 0) {
+            status.innerText = "No face detected.";
+            btn.disabled = false;
+            return;
+        }
+
+        // Match Faces
+        if (labeledFaceDescriptors.length > 0) {
+            faceMatcher = new faceapi.FaceMatcher(labeledFaceDescriptors, 0.6);
+        }
+
+        // Process each face
+        for (const detection of detections) {
+            let name = "unknown";
+            
+            if (faceMatcher) {
+                const bestMatch = faceMatcher.findBestMatch(detection.descriptor);
+                if (bestMatch.label !== 'unknown') {
+                    name = bestMatch.label;
+                }
+            }
+
+            // If unknown, ask user
+            if (name === "unknown") {
+                const newName = prompt("New student detected! Who is this?");
+                if (!newName) continue; // Skip if cancelled
+                
+                name = newName;
+                // Save to local memory for next time
+                const newLabel = new faceapi.LabeledFaceDescriptors(name, [detection.descriptor]);
+                labeledFaceDescriptors.push(newLabel);
+                saveLocalMemory();
+                
+                // Rebuild matcher immediately
+                faceMatcher = new faceapi.FaceMatcher(labeledFaceDescriptors, 0.6);
+            }
+
+            // Send to Google Drive
+            await uploadToDrive(name);
+        }
+        
+        status.innerText = `Attendance marked for ${detections.length} student(s)!`;
+        btn.disabled = false;
+    }
+
+    // 3. Upload to Google Script
+    async function uploadToDrive(name) {
+        // Capture the frame as an image
+        const canvas = document.createElement('canvas');
+        canvas.width = video.width;
+        canvas.height = video.height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const imageBase64 = canvas.toDataURL('image/jpeg', 0.8);
+
+        // Send via special "no-cors" mode (limitation of simple fetch, but works for GAS)
+        const payload = {
+            name: name,
+            image: imageBase64
+        };
+
+        // We use 'no-cors' mode or a standard text/plain POST to avoid complex pre-flight checks
+        await fetch(GOOGLE_SCRIPT_URL, {
+            method: 'POST',
+            body: JSON.stringify(payload)
+        });
+    }
+
+    // 4. Persistence (Browser Cache)
+    function saveLocalMemory() {
+        const serializable = labeledFaceDescriptors.map(lfd => ({
+            label: lfd.label,
+            descriptors: lfd.descriptors.map(d => Array.from(d))
+        }));
+        localStorage.setItem('prof_faces_v1', JSON.stringify(serializable));
+    }
+
+    function loadLocalMemory() {
+        const data = localStorage.getItem('prof_faces_v1');
+        if (data) {
+            const parsed = JSON.parse(data);
+            labeledFaceDescriptors = parsed.map(item => new faceapi.LabeledFaceDescriptors(
+                item.label,
+                item.descriptors.map(d => new Float32Array(d))
+            ));
+            console.log("Loaded known students.");
+        }
+    }
+</script>
+</body>
+</html>
